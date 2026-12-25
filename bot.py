@@ -12,10 +12,11 @@ load_dotenv()
 CHARACTERS_FILE = os.path.join(os.path.dirname(__file__), "characters.txt")
 CHARACTERS_PAGE_SIZE = 25
 STAGES = [
-    "Spiral Mountain",
-    "Goomba Road",
-    "Pokemon Stadium",
+    "Dream Land",
+    "Gooma Road",
     "Glacial River (Remix)",
+    "Pokemon Stadium 2",
+    "Spiral Mountain",
 ]
 
 def load_characters() -> list[str]:
@@ -212,39 +213,62 @@ class StageStrikeButton(discord.ui.Button):
         session.banned_stages.append(stage)
 
         if len(session.banned_stages) == 1:
+            for child in view.children:
+                child.disabled = True
+            await interaction.response.edit_message(
+                content=(
+                    f"You banned **{stage}**. Your opponent will now ban two stages."
+                ),
+                view=view,
+            )
+            try:
+                await session.loser.send(
+                    f"Your opponent banned **{stage}**. Ban two stages from the remaining options:",
+                    view=StageStrikeView(session, session.loser),
+                )
+            except discord.Forbidden:
+                channel_obj = client.get_channel(session.channel_id) or await client.fetch_channel(
+                    session.channel_id
+                )
+                await channel_obj.send(
+                    "Could not DM the loser to ban stages. Stage strike cancelled."
+                )
+                del pending_strikes[session.winner.id]
+                del pending_strikes[session.loser.id]
+            return
+
+        if len(session.banned_stages) == 2:
             view._refresh_buttons()
             await interaction.response.edit_message(
                 content=(
-                    f"You banned **{stage}** as your first strike. "
-                    "Choose your second strike from the remaining stages."
+                    f"You banned **{stage}**. Choose your second ban from the remaining stages."
                 ),
                 view=view,
             )
             return
 
-        # Second strike completed.
         for child in view.children:
             child.disabled = True
         await interaction.response.edit_message(
             content=(
-                f"You banned **{session.banned_stages[0]}** and **{session.banned_stages[1]}**. "
-                "Waiting for your opponent to pick from the remaining stages..."
+                f"You banned **{session.banned_stages[1]}** and **{stage}**. "
+                "Your opponent will now choose from the remaining two stages."
             ),
             view=view,
         )
 
         remaining = [stage for stage in STAGES if stage not in session.banned_stages]
-        loser = session.loser
         try:
-            await loser.send(
+            await session.winner.send(
                 "Your opponent has banned two stages. Choose the **starting stage** from the remaining options:",
                 view=StageChooseView(session, remaining),
             )
         except discord.Forbidden:
-            channel = session.channel_id
-            channel_obj = client.get_channel(channel) or await client.fetch_channel(channel)
+            channel_obj = client.get_channel(session.channel_id) or await client.fetch_channel(
+                session.channel_id
+            )
             await channel_obj.send(
-                "Could not DM the loser to choose the starting stage. Stage strike cancelled."
+                "Could not DM the winner to choose the starting stage. Stage strike cancelled."
             )
             del pending_strikes[session.winner.id]
             del pending_strikes[session.loser.id]
@@ -264,7 +288,16 @@ class StageStrikeView(discord.ui.View):
             self.add_item(StageStrikeButton(stage))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.player.id:
+        expected_player = (
+            self.session.winner
+            if not self.session.banned_stages
+            else self.session.loser
+        )
+        if (
+            interaction.user.id != self.player.id
+            or interaction.user.id != expected_player.id
+            or len(self.session.banned_stages) >= 3
+        ):
             await interaction.response.send_message(
                 "This isn't your stage ban to make.", ephemeral=True
             )
@@ -280,7 +313,7 @@ class StageChooseView(discord.ui.View):
             self.add_item(StageChooseButton(stage))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.session.loser.id:
+        if interaction.user.id != self.session.winner.id:
             await interaction.response.send_message(
                 "This isn't your stage to choose.", ephemeral=True
             )
@@ -307,8 +340,9 @@ class StageChooseButton(discord.ui.Button):
         channel = session.channel_id
         channel_obj = client.get_channel(channel) or await client.fetch_channel(channel)
         await channel_obj.send(
-            f"Stage strike complete! {session.winner.mention} banned **{session.banned_stages[0]}** and **{session.banned_stages[1]}**. "
-            f"{session.loser.mention} picked **{self.stage}** as the starting stage."
+            f"Stage strike complete! {session.winner.mention} banned **{session.banned_stages[0]}**. "
+            f"{session.loser.mention} banned **{session.banned_stages[1]}** and **{session.banned_stages[2]}**. "
+            f"{session.winner.mention} picked **{self.stage}** as the starting stage."
         )
         del pending_strikes[session.winner.id]
         del pending_strikes[session.loser.id]
@@ -551,7 +585,7 @@ async def rps(
 
 @client.tree.command(
     name="strikerps",
-    description="Play rock-paper-scissors; winner bans two stages and loser picks the starting stage",
+    description="Play rock-paper-scissors; winner bans one stage, loser bans two, and winner picks",
 )
 @app_commands.describe(opponent="Opponent for the strikerps match")
 async def strikerps(
@@ -593,7 +627,7 @@ async def strikerps(
         try:
             await player.send(
                 f"You've been challenged to **rock-paper-scissors** in **{interaction.guild.name}**! "
-                "The winner will ban two stages, and the loser will choose the starting stage.",
+                "The winner will ban one stage, the loser will ban two, and the winner will choose the starting stage.",
                 view=RPSChoiceView(session, player),
             )
         except discord.Forbidden:
@@ -641,20 +675,24 @@ async def coinflip(
         )
         return
 
+    await interaction.response.defer()
+
     winner = random.choice((player_one, player_two))
     loser = player_two if winner is player_one else player_one
 
-    await interaction.response.send_message(
-        f"Coinflip result:\n"
-        f"{winner.mention} wins and will strike two stages.\n"
-        f"{loser.mention} will then pick from the remaining two stages to begin the set.\n\n"
-        f"**Legal Stages: Spiral Mountain, Goomba Road, Pokemon Stadium, Glacial River (Remix).**"
+    await interaction.edit_original_response(
+        content=(
+            f"Coinflip result:\n"
+            f"{winner.mention} wins and will ban one stage.\n"
+            f"{loser.mention} will then ban two stages, and {winner.mention} will pick from the remaining two stages to begin the set.\n\n"
+            f"**Legal Stages: {', '.join(STAGES)}.**"
+        )
     )
 
 
 @client.tree.command(
     name="strike",
-    description="Randomly select a player via coinflip: winner bans two stages, loser picks the starting stage",
+    description="Randomly select a player: winner bans one stage, loser bans two, and winner picks",
 )
 @app_commands.describe(opponent="Opponent for the stage strike")
 async def strike(
@@ -676,6 +714,8 @@ async def strike(
         )
         return
 
+    await interaction.response.defer()
+
     winner = random.choice((player_one, player_two))
     loser = player_two if winner is player_one else player_one
     session = StrikeSession(
@@ -686,14 +726,16 @@ async def strike(
     pending_strikes[winner.id] = session
     pending_strikes[loser.id] = session
 
-    await interaction.response.send_message(
-        f"{winner.mention} wins the coinflip and will ban two stages. "
-        f"{loser.mention} will pick from the remaining stages.",
+    await interaction.edit_original_response(
+        content=(
+            f"{winner.mention} wins the coinflip and will ban one stage. "
+            f"{loser.mention} will then ban two stages, and {winner.mention} will pick from the remaining two."
+        )
     )
 
     try:
         await winner.send(
-            "You won the strike. Ban two stages from the list below:",
+            "You won the strike. Ban one stage from the list below:",
             view=StageStrikeView(session, winner),
         )
     except discord.Forbidden:
@@ -750,9 +792,11 @@ async def reveal_rps(session: RPSSession):
     )
 
     stageclause = (
-        f"{session.player_one.mention} strikes two stages. Then, {session.player_two.mention} will pick from the remaining two stages to begin the set."
+        f"{session.player_one.mention} bans one stage, then {session.player_two.mention} bans two. "
+        f"{session.player_one.mention} will pick from the remaining two stages to begin the set."
         if winner == "one"
-        else f"{session.player_two.mention} strikes two stages. Then, {session.player_one.mention} will pick from the remaining two stages to begin the set."
+        else f"{session.player_two.mention} bans one stage, then {session.player_one.mention} bans two. "
+        f"{session.player_two.mention} will pick from the remaining two stages to begin the set."
     )
 
     if session.stage_strike:
@@ -770,21 +814,20 @@ async def reveal_rps(session: RPSSession):
             f"**{session.player_one.display_name}** picked **{choice_one.capitalize()}**.\n"
             f"**{session.player_two.display_name}** picked **{choice_two.capitalize()}**.\n"
             f"{outcome}\n\n"
-            #f"{stageclause}\n\n"
-            f"The winner will now ban two stages via DM."
+            f"The winner will now ban one stage via DM; the loser will ban two, and the winner will pick from the remaining stages."
         )
 
         try:
             await loser_user.send(
-                f"{outcome} Your opponent won strikerps and will ban two stages. "
-                "You'll choose the starting stage from the remaining stages once they finish."
+                f"{outcome} Your opponent won strikerps and will ban one stage. "
+                "You'll ban two stages after their first ban. They will then choose from the remaining two."
             )
         except discord.Forbidden:
             pass
 
         try:
             await winner_user.send(
-                "You won rock-paper-scissors. Ban two stages from the list below:",
+                "You won rock-paper-scissors. Ban one stage from the list below:",
                 view=StageStrikeView(strike_session, winner_user),
             )
         except discord.Forbidden:
@@ -799,7 +842,7 @@ async def reveal_rps(session: RPSSession):
             f"**{session.player_two.display_name}** picked **{choice_two.capitalize()}**.\n"
             f"{outcome}\n\n"
             f"{stageclause}\n\n"
-            f"**Legal Stages: Spiral Mountain, Goomba Road, Pokemon Stadium, Glacial River (Remix).**"
+            f"**Legal Stages: {', '.join(STAGES)}.**"
         )
 
     if not session.stage_strike:
